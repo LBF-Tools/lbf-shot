@@ -1,0 +1,30 @@
+[package]
+name = "lbf-shot"
+description = "LBF Shot — screenshots with annotation, pinning and OCR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "lbfshot"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+lbf-win = { workspace = true }
+lbf-core = { workspace = true }
+lbf-i18n = { workspace = true }
+lbf-ui = { workspace = true }
+lbf-ocr = { workspace = true }
+lbf-calendar = { workspace = true }
+serde = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+lbf-build = { workspace = true }

@@ -1,0 +1,8 @@
+{
+  "name": "LBF Shot",
+  "exe": "lbfshot",
+  "package": "lbf-shot",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Shot"
+}

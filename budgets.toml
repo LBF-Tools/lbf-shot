@@ -1,0 +1,4 @@
+[startup]
+cold_start_ms = 50
+idle_private_mb = 8.0
+exe_size_mb = 2.0
