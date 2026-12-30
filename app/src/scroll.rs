@@ -57,7 +57,14 @@ fn grab(top: HWND, region: Rect) -> Option<Image> {
             return None;
         }
         let _ = GdiFlush();
-        let full = c.to_image();
+        let mut full = c.to_image();
+        // Windows of right-to-left programs come out as a mirror image, unless they have no frame.
+        let (style, ex) = (GetWindowLongW(top, GWL_STYLE) as u32, GetWindowLongW(top, GWL_EXSTYLE) as u32);
+        if ex & WS_EX_LAYOUTRTL.0 != 0 && style & (WS_THICKFRAME | WS_CAPTION).0 != 0 {
+            for row in full.bgra.chunks_exact_mut(ww as usize * 4) {
+                row.as_chunks_mut::<4>().0.reverse();
+            }
+        }
         let (ox, oy) = (region.x - wr.left, region.y - wr.top);
         let (x0, y0) = (ox.max(0), oy.max(0));
         let (x1, y1) = ((ox + region.w).min(ww), (oy + region.h).min(wh));
@@ -165,7 +172,7 @@ fn esc_pressed() -> bool {
 
 /// Captures `region` (screen coordinates) of `top`, scrolling `pane` until the end, Esc or [`MAX_HEIGHT`].
 pub fn capture(top: HWND, pane: HWND, region: Rect) -> Result<Image, String> {
-    let first = grab(top, region).ok_or("capture failed")?;
+    let first = grab(top, region).ok_or_else(String::new)?;
     let (w, h) = (first.w, first.h as usize);
     let at = POINT { x: region.x + region.w / 2, y: region.y + region.h / 2 };
     let notches = (first.h / 160).clamp(1, 5);

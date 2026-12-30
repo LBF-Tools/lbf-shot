@@ -45,6 +45,7 @@ pub fn pin(img: Image, x: i32, y: i32) {
         popup: true,
     };
     if let Ok(win) = window::create(spec, Box::new(Pin { img, canvas: None, zoom: 1.0, alpha: 255 })) {
+        win.keep_ltr();
         // SAFETY: style tweaks on our own window.
         unsafe {
             let style = GetWindowLongW(win.hwnd, GWL_STYLE) as u32 & !WS_THICKFRAME.0;
@@ -152,7 +153,9 @@ impl Handler for Pin {
                     Some(M_COPY) => {
                         self.img.copy_to_clipboard(Some(w.hwnd));
                     }
-                    Some(M_SAVE) => crate::overlay::save_dialog(Some(w.hwnd), &self.img),
+                    Some(M_SAVE) => {
+                        crate::overlay::save_dialog(Some(w.hwnd), &self.img);
+                    }
                     Some(M_ZOOM1) => {
                         self.zoom = 1.0;
                         self.alpha = 255;
@@ -166,6 +169,8 @@ impl Handler for Pin {
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
+            // One pixel of the picture is one pixel on every monitor.
+            WM_DPICHANGED => Some(LRESULT(0)),
             _ => None,
         }
     }

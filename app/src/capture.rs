@@ -127,6 +127,12 @@ impl Frozen {
         }
     }
 
+    #[cfg(test)]
+    pub fn from_canvas(c: Canvas, x: i32, y: i32) -> Frozen {
+        let c = std::mem::ManuallyDrop::new(c);
+        Frozen { x, y, w: c.w, h: c.h, dc: c.dc, bmp: c.bmp, old: c.old, bits: c.bits }
+    }
+
     /// Colour at client (virtual-screen-relative) coordinates as 0xRRGGBB.
     pub fn pixel(&self, px: i32, py: i32) -> Option<u32> {
         if px < 0 || py < 0 || px >= self.w || py >= self.h {
@@ -163,6 +169,13 @@ pub fn window_rects(origin: (i32, i32), skip: &[HWND]) -> Vec<Rect> {
         unsafe {
             let ctx = &mut *(lp.0 as *mut Ctx);
             if ctx.skip.contains(&h) || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return BOOL(1);
+            }
+            // Not the desktop (a click there means the monitor) and nothing the mouse goes through.
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(h, &mut class) as usize;
+            if ex & WS_EX_TRANSPARENT.0 != 0 || matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;

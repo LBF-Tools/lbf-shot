@@ -38,3 +38,4 @@ ocr-failed = Text recognition failed.
 tool-text = Text
 scroll-done = Scrolling capture copied ({ $w } × { $h }). Choose where to save it, or paste it anywhere.
 scroll-failed = The scrolling capture did not work.
+copy-failed = The picture could not be copied: another program is using the clipboard. Try again.

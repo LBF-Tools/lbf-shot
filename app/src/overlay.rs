@@ -116,6 +116,8 @@ struct Overlay {
     frozen: Frozen,
     back: Option<Canvas>,
     mode: Mode,
+    /// Makes the pixelated blocks different in every picture.
+    seed: u64,
     windows: Vec<Rect>,
     hover_window: Option<Rect>,
     sel: Option<Rect>,
@@ -131,6 +133,21 @@ struct Overlay {
     owner: UiHandle,
     /// The text box being typed into (Text tool) and where it was opened.
     text_edit: Option<(lbf_ui::Ctl, (i32, i32))>,
+}
+
+thread_local! {
+    /// The overlay on the screen, so that the hotkey does not photograph it.
+    static OPEN: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+/// Whether a text starts with a right-to-left letter.
+fn starts_rtl(text: &str) -> bool {
+    text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+/// The colour of the highlighter: light enough for the text below.
+fn pale(c: u32) -> u32 {
+    (0..3).map(|i| ((((c >> (i * 8)) & 0xFF) + 2 * 0xFF) / 3) << (i * 8)).sum()
 }
 
 fn norm(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
@@ -149,13 +166,24 @@ fn intersect(a: Rect, b: Rect) -> Rect {
 
 /// Opens the overlay over a fresh capture of all monitors.
 pub fn start(mode: Mode, owner: UiHandle) {
+    let open_now = OPEN.get();
+    // SAFETY: window queries and activation of our own window.
+    unsafe {
+        if IsWindowVisible(open_now).as_bool() {
+            if !window::no_activate() {
+                let _ = SetForegroundWindow(open_now);
+            }
+            return;
+        }
+    }
     let Some(frozen) = Frozen::grab() else { return };
     let windows = window_rects((frozen.x, frozen.y), &[]);
-    let (x, y, w, h) = (frozen.x, frozen.y, frozen.w, frozen.h);
+    let (x, y) = (frozen.x, frozen.y);
     let ov = Overlay {
         frozen,
         back: None,
         mode,
+        seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1),
         windows,
         hover_window: None,
         sel: None,
@@ -171,6 +199,13 @@ pub fn start(mode: Mode, owner: UiHandle) {
         owner,
         text_edit: None,
     };
+    if let Some(win) = open(ov, x, y, !window::no_activate()) {
+        win.activate();
+    }
+}
+
+fn open(ov: Overlay, x: i32, y: i32, front: bool) -> Option<Win> {
+    let (w, h) = (ov.frozen.w, ov.frozen.h);
     let spec = WindowSpec {
         class: "LBF.Shot.Overlay".into(),
         title: tr("app-title"),
@@ -182,18 +217,20 @@ pub fn start(mode: Mode, owner: UiHandle) {
         main: false,
         popup: true,
     };
-    if let Ok(win) = window::create(spec, Box::new(ov)) {
-        // SAFETY: style tweaks and placement of our own window over the virtual screen.
-        unsafe {
-            let style = GetWindowLongW(win.hwnd, GWL_STYLE) as u32 & !WS_THICKFRAME.0;
-            SetWindowLongW(win.hwnd, GWL_STYLE, style as i32);
-            let _ = SetWindowPos(win.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-            if !window::no_activate() {
-                let _ = SetForegroundWindow(win.hwnd);
-            }
+    let win = window::create(spec, Box::new(ov)).ok()?;
+    win.keep_ltr();
+    OPEN.set(win.hwnd);
+    // SAFETY: style tweaks and placement of our own window.
+    unsafe {
+        let style = GetWindowLongW(win.hwnd, GWL_STYLE) as u32 & !WS_THICKFRAME.0;
+        SetWindowLongW(win.hwnd, GWL_STYLE, style as i32);
+        let place = SWP_SHOWWINDOW | SWP_FRAMECHANGED | if front { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE };
+        let _ = SetWindowPos(win.hwnd, Some(HWND_TOPMOST), x, y, w, h, place);
+        if front {
+            let _ = SetForegroundWindow(win.hwnd);
         }
-        win.activate();
     }
+    Some(win)
 }
 
 /// Runs a scrolling capture of `region` (screen coordinates) on a worker thread; the result goes to `owner`.
@@ -206,20 +243,21 @@ pub fn start_scroll(top: Option<HWND>, region: Rect, owner: UiHandle) {
         let (cx, cy) = (region.x + region.w / 2, region.y + region.h / 2);
         let res = match top.map(|h| HWND(h as *mut _)).or_else(|| crate::scroll::target_at(cx, cy).map(|t| t.1)) {
             Some(top) => crate::scroll::capture(top, crate::scroll::pane_at(top, cx, cy), region),
-            None => Err("no window".into()),
+            None => Err(String::new()),
         };
         owner.post(crate::MSG_SCROLL_DONE, res);
     });
 }
 
-/// Save dialog (PNG/JPEG) with a dated default name.
-pub fn save_dialog(owner: Option<HWND>, img: &Image) {
+/// Save dialog (PNG/JPEG) with a dated default name. Returns whether the picture was saved.
+pub fn save_dialog(owner: Option<HWND>, img: &Image) -> bool {
     let filters: [Filter; 2] = [("PNG", "*.png"), ("JPEG", "*.jpg;*.jpeg")];
-    if let Some(path) = dialogs::save_file(owner, &tr("action-save"), &default_name("png"), &filters, "png")
-        && let Err(e) = img.save(&path)
-    {
+    let Some(path) = dialogs::save_file(owner, &tr("action-save"), &default_name("png"), &filters, "png") else { return false };
+    let saved = img.save(&path);
+    if let Err(e) = &saved {
         dialogs::message(owner, &format!("{}\n{}", tr("save-failed"), e.message()), &tr("app-title"), dialogs::Icon::Error);
     }
+    saved.is_ok()
 }
 
 /// Recognizes text on a worker thread and posts the result to `owner`.
@@ -288,7 +326,12 @@ impl Overlay {
         e
     }
 
-    fn output(&self) -> Option<Image> {
+    /// Line width of the annotations: the same on the screen and in the picture.
+    fn unit(w: Win) -> i32 {
+        w.s(3).max(1)
+    }
+
+    fn output(&self, w: Win) -> Option<Image> {
         let s = self.sel?;
         let c = Canvas::new(s.w.max(1), s.h.max(1))?;
         // SAFETY: copy the selection from the frozen screen, then draw annotations shifted.
@@ -296,21 +339,29 @@ impl Overlay {
             let _ = BitBlt(c.dc, 0, 0, s.w, s.h, Some(self.frozen.dc), s.x, s.y, SRCCOPY);
         }
         for a in &self.anns {
-            self.draw_ann(c.dc, a, s.x, s.y, 3);
+            self.draw_ann(c.dc, a, s.x, s.y, Self::unit(w));
         }
         Some(c.to_image())
     }
 
     fn finish(&mut self, w: Win, action: Btn) {
-        let Some(img) = self.output() else { return };
+        let Some(img) = self.output(w) else { return };
         let s = self.sel.unwrap_or_default();
         match action {
             Btn::Copy => {
-                img.copy_to_clipboard(Some(w.hwnd));
+                if !img.copy_to_clipboard(Some(w.hwnd)) {
+                    // Another program is using the clipboard. The picture must not be lost.
+                    dialogs::message(Some(w.hwnd), &tr("copy-failed"), &tr("app-title"), dialogs::Icon::Error);
+                    return;
+                }
             }
             Btn::Save => {
                 w.set_visible(false);
-                save_dialog(None, &img);
+                if !save_dialog(None, &img) {
+                    w.set_visible(true);
+                    w.activate();
+                    return;
+                }
             }
             Btn::Pin => pin::pin(img, s.x + self.frozen.x, s.y + self.frozen.y),
             Btn::Ocr => run_ocr(img, self.owner),
@@ -359,12 +410,13 @@ impl Overlay {
                     let _ = DeleteObject(HGDIOBJ(br.0));
                 }
                 Ann::Pen(pts, _) => {
-                    let p: Vec<POINT> = pts.iter().map(|(x, y)| POINT { x: x - ox, y: y - oy }).collect();
+                    let mut p: Vec<POINT> = pts.iter().map(|(x, y)| POINT { x: x - ox, y: y - oy }).collect();
+                    p.extend(p.last().copied()); // a single point would draw nothing
                     let _ = Polyline(dc, &p);
                 }
                 Ann::Marker(pts, _) => {
                     // Highlighter: AND the colour into the image (text stays readable).
-                    let mpen = CreatePen(PS_SOLID, width * 6, COLORREF(color));
+                    let mpen = CreatePen(PS_SOLID, width * 6, COLORREF(pale(color)));
                     let old = SelectObject(dc, HGDIOBJ(mpen.0));
                     let rop = SetROP2(dc, R2_MASKPEN);
                     let p: Vec<POINT> = pts.iter().map(|(x, y)| POINT { x: x - ox, y: y - oy }).collect();
@@ -393,7 +445,7 @@ impl Overlay {
                         DEFAULT_CHARSET,
                         OUT_TT_PRECIS,
                         CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
+                        ANTIALIASED_QUALITY,
                         0,
                         windows::core::PCWSTR(face.as_ptr()),
                     );
@@ -421,7 +473,7 @@ impl Overlay {
                         DEFAULT_CHARSET,
                         OUT_TT_PRECIS,
                         CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
+                        ANTIALIASED_QUALITY,
                         0,
                         windows::core::PCWSTR(face.as_ptr()),
                     );
@@ -430,12 +482,15 @@ impl Overlay {
                     SetTextColor(dc, COLORREF(color));
                     let mut t: Vec<u16> = text.encode_utf16().collect();
                     let mut rc = RECT { left: x - ox, top: y - oy, right: x - ox + 4000, bottom: y - oy + 4000 };
-                    DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_NOCLIP);
+                    let order = if starts_rtl(text) { DT_RTLREADING } else { DRAW_TEXT_FORMAT(0) };
+                    DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_NOCLIP | order);
                     SelectObject(dc, of);
                     let _ = DeleteObject(HGDIOBJ(font.0));
                 }
                 Ann::Pixelate(r) => {
-                    let block = (width * 4).max(8);
+                    // Larger than the letters of usual text, and every block is a little off: averages alone can be traced
+                    // back to the text.
+                    let block = (width * 6).max(18);
                     let mut by = r.y;
                     while by < r.bottom() {
                         let mut bx = r.x;
@@ -453,7 +508,11 @@ impl Overlay {
                                 }
                             }
                             if let (Some(ra), Some(ga), Some(ba)) = (rs.checked_div(n), gs.checked_div(n), bs.checked_div(n)) {
-                                let br = CreateSolidBrush(COLORREF(ra | (ga << 8) | (ba << 16)));
+                                let mut h = self.seed ^ ((bx as u64) << 32 | by as u32 as u64);
+                                h = (h ^ (h >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                                let off = |v: u32| (v as i32 + ((h >> 40) % 33) as i32 - 16).clamp(0, 255) as u32 & 0xF8;
+                                let br = CreateSolidBrush(COLORREF(off(ra) | (off(ga) << 8) | (off(ba) << 16)));
                                 FillRect(dc, &RECT { left: bx - ox, top: by - oy, right: bx - ox + bw, bottom: by - oy + bh }, br);
                                 let _ = DeleteObject(HGDIOBJ(br.0));
                             }
@@ -500,7 +559,7 @@ impl Overlay {
                 None => dim(Rect::new(0, 0, fw, fh)),
             }
             for a in self.anns.iter().chain(self.drawing.iter()) {
-                self.draw_ann(dc, a, 0, 0, w.s(3));
+                self.draw_ann(dc, a, 0, 0, Self::unit(w));
             }
             if let Some(s) = focus {
                 let pen = CreatePen(PS_SOLID, w.s(2).max(1), pal.accent);
@@ -794,6 +853,13 @@ impl Overlay {
         w.invalidate();
     }
 
+    /// The mouse never gets past the last pixel of a monitor; there it means the edge.
+    fn to_edge(&self, x: i32, y: i32) -> (i32, i32) {
+        let m = window::monitor_rect_at(x + self.frozen.x, y + self.frozen.y);
+        let (right, bottom) = (m.right() - self.frozen.x, m.bottom() - self.frozen.y);
+        (if x == right - 1 { right } else { x }, if y == bottom - 1 { bottom } else { y })
+    }
+
     fn on_down(&mut self, w: Win, x: i32, y: i32) {
         if self.text_edit.is_some() {
             self.commit_text(w);
@@ -830,6 +896,9 @@ impl Overlay {
                 let edit = lbf_ui::Ctl::edit(w, 500, "", lbf_ui::EditOpts::default());
                 edit.set_font_kind(w.dpi(), lbf_ui::font::FontKind::Heading);
                 edit.set_rect(Rect::new(x, y, w.s(360), size + w.s(12)));
+                if lbf_i18n::is_rtl() {
+                    edit.set_rtl_reading(false);
+                }
                 edit.focus();
                 self.text_edit = Some((edit, (x, y)));
                 // SAFETY: release the capture taken above; typing goes to the edit.
@@ -873,13 +942,17 @@ impl Overlay {
                     self.moved = true;
                 }
                 if self.moved {
+                    let (x, y) = self.to_edge(x, y);
                     self.sel = Some(norm(x0, y0, x, y));
                 }
             }
             Drag::Move(x0, y0, orig) => {
-                self.sel = Some(Rect::new(orig.x + x - x0, orig.y + y - y0, orig.w, orig.h));
+                let nx = (orig.x + x - x0).clamp(0, (self.frozen.w - orig.w).max(0));
+                let ny = (orig.y + y - y0).clamp(0, (self.frozen.h - orig.h).max(0));
+                self.sel = Some(Rect::new(nx, ny, orig.w, orig.h));
             }
             Drag::Resize(e, o) => {
+                let (x, y) = self.to_edge(x, y);
                 let (mut l, mut t, mut r, mut b) = (o.x, o.y, o.right(), o.bottom());
                 if e & 1 != 0 {
                     l = x;
@@ -893,7 +966,10 @@ impl Overlay {
                 if e & 8 != 0 {
                     b = y;
                 }
-                self.sel = Some(norm(l, t, r, b));
+                let n = norm(l, t, r, b);
+                if n.w >= 2 && n.h >= 2 {
+                    self.sel = Some(n);
+                }
             }
             Drag::Draw(x0, y0) => {
                 // SAFETY: key-state query (Shift constrains shapes).
@@ -1000,6 +1076,15 @@ impl Handler for Overlay {
 
     fn on_command(&mut self, w: Win, id: u16, _code: u16) {
         match id {
+            // The box shows the text in the same order as the picture will.
+            500 => {
+                if let Some((e, _)) = &self.text_edit {
+                    let t = e.text();
+                    if t.chars().any(char::is_alphabetic) {
+                        if starts_rtl(&t) { e.set_rtl_reading(false) } else { e.set_ltr() }
+                    }
+                }
+            }
             1 if self.text_edit.is_some() => self.commit_text(w),
             2 if self.text_edit.is_some() => {
                 if let Some((e, _)) = self.text_edit.take() {
@@ -1030,6 +1115,8 @@ impl Handler for Overlay {
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
+            // The overlay covers all monitors pixel by pixel, whatever their scaling.
+            WM_DPICHANGED => Some(LRESULT(0)),
             WM_LBUTTONDOWN => {
                 let (x, y) = xy();
                 self.on_down(w, x, y);
@@ -1053,6 +1140,9 @@ impl Handler for Overlay {
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP => {
+                if let Some((e, _)) = self.text_edit.take() {
+                    e.destroy();
+                }
                 if self.editing {
                     self.editing = false;
                     self.sel = None;
@@ -1095,12 +1185,16 @@ impl Handler for Overlay {
 
     fn on_activate(&mut self, w: Win, active: bool) {
         // Clicking elsewhere (e.g. Alt+Tab) cancels, like other capture tools — but not while a save dialog is open.
-        if !active && w.is_visible() && self.drag_is_idle() {
+        // What was already drawn is not thrown away because another program came to the front.
+        if !active && w.is_visible() && self.drag_is_idle() && self.anns.is_empty() && self.text_edit.is_none() {
             w.close();
         }
     }
 
-    fn on_destroy(&mut self, _w: Win) {
+    fn on_destroy(&mut self, w: Win) {
+        if OPEN.get() == w.hwnd {
+            OPEN.set(HWND::default());
+        }
         self.back = None;
     }
 }
@@ -1108,5 +1202,278 @@ impl Handler for Overlay {
 impl Overlay {
     fn drag_is_idle(&self) -> bool {
         matches!(self.drag, Drag::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Turn = (fn(), std::sync::mpsc::Sender<()>);
+
+    /// The real window class exists once per process: these tests take turns, in one thread.
+    fn in_turn(f: fn()) {
+        static TURN: std::sync::OnceLock<std::sync::mpsc::Sender<Turn>> = std::sync::OnceLock::new();
+        let queue = TURN.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Turn>();
+            std::thread::spawn(move || {
+                for (f, done) in rx {
+                    f();
+                    let _ = done.send(());
+                }
+            });
+            tx
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        queue.send((f, tx)).expect("an earlier test in the window thread failed");
+        rx.recv().expect("failed, see above");
+    }
+
+    #[test]
+    fn the_window_is_not_mirrored() {
+        in_turn(not_mirrored);
+    }
+
+    #[test]
+    fn typing_text_in_the_real_window() {
+        in_turn(typing);
+    }
+
+    struct Hidden;
+    impl Handler for Hidden {}
+
+    /// Persian is its own run, because a process has one language: `LBF_SHOT_LANG=fa cargo test`.
+    fn lang() -> String {
+        std::env::var("LBF_SHOT_LANG").unwrap_or_else(|_| "en".into())
+    }
+
+    /// An invisible window and an overlay over a drawn picture: nothing appears on the screen.
+    fn overlay() -> (Win, Overlay) {
+        std::mem::forget(lbf_win::com::ComGuard::sta());
+        let lang = lang();
+        lbf_i18n::init(crate::FTL, Some(&lang));
+        lbf_ui::init(lbf_core::ThemePref::Dark);
+        let spec = WindowSpec {
+            class: format!("LBF.Shot.Test.{lang}.{:?}", std::thread::current().id()),
+            title: "test".into(),
+            width: 100,
+            height: 100,
+            min_width: 1,
+            min_height: 1,
+            accept_files: false,
+            main: false,
+            popup: true,
+        };
+        let w = window::create(spec, Box::new(Hidden)).unwrap_or_else(|_| panic!("no window"));
+        let m = window::monitor_rect_at(0, 0);
+        let c = Canvas::new(m.w, m.h).unwrap();
+        // SAFETY: drawing into our own canvas.
+        unsafe {
+            for i in 0..m.h {
+                let b = CreateSolidBrush(COLORREF(0x00F0_F0F0 - (i as u32 * 90 / m.h as u32) * 0x0001_0001));
+                FillRect(c.dc, &RECT { left: 0, top: i, right: m.w, bottom: i + 1 }, b);
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+            SetBkMode(c.dc, TRANSPARENT);
+            for i in 0..12 {
+                let t: Vec<u16> = format!("Line {i}: secret 4711-{i:04} and some more words").encode_utf16().collect();
+                let _ = TextOutW(c.dc, 120, 120 + i * 24, &t);
+            }
+            let _ = GdiFlush();
+        }
+        let o = Overlay {
+            frozen: Frozen::from_canvas(c, m.x, m.y),
+            back: Canvas::new(m.w, m.h),
+            mode: Mode::Region,
+            seed: 1,
+            windows: vec![],
+            hover_window: None,
+            sel: None,
+            editing: false,
+            tool: Tool::Select,
+            color: 0,
+            anns: vec![],
+            drawing: None,
+            drag: Drag::None,
+            mouse: (-1, -1),
+            moved: false,
+            hover_btn: None,
+            owner: w.handle(),
+            text_edit: None,
+        };
+        (w, o)
+    }
+
+    fn drag(o: &mut Overlay, w: Win, pts: &[(i32, i32)]) {
+        o.on_move(w, pts[0].0, pts[0].1);
+        o.on_down(w, pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            o.on_move(w, p.0, p.1);
+        }
+        let l = pts[pts.len() - 1];
+        o.on_up(w, l.0, l.1);
+    }
+
+    fn shown(o: &Overlay, w: Win) -> Image {
+        let b = o.back.as_ref().unwrap();
+        o.paint(w, b.dc);
+        b.to_image()
+    }
+
+    fn save(img: &Image, name: &str) {
+        if let Ok(d) = std::env::var("LBF_SHOT_PICTURES") {
+            img.save(&std::path::Path::new(&d).join(name)).unwrap();
+        }
+    }
+
+    fn annotate(o: &mut Overlay, w: Win, text: &str) {
+        drag(o, w, &[(100, 100), (400, 300), (700, 500)]);
+        for (key, pts) in [
+            (0x52, vec![(120, 120), (150, 140), (300, 190)]),
+            (0x45, vec![(320, 120), (350, 140), (420, 190)]),
+            (0x41, vec![(450, 200), (460, 180), (560, 130)]),
+            (0x50, vec![(120, 320), (160, 300), (200, 330), (240, 300)]),
+            (0x48, vec![(120, 230), (200, 230), (330, 230)]),
+            (0x4E, vec![(600, 150)]),
+            (0x4E, vec![(640, 150)]),
+            (0x42, vec![(180, 260), (200, 270), (340, 296)]),
+        ] {
+            o.on_key(w, key);
+            drag(o, w, &pts);
+        }
+        o.on_key(w, 0x58);
+        drag(o, w, &[(430, 330)]);
+        if let Some((e, _)) = &o.text_edit {
+            e.set_text(text);
+        }
+        o.commit_text(w);
+    }
+
+    #[test]
+    fn the_picture_is_what_was_shown() {
+        let lang = lang();
+        for text in [if lang == "fa" { "سلام LBF Shot (1)!" } else { "Hello world (1)" }] {
+            let (w, mut o) = overlay();
+            annotate(&mut o, w, text);
+            assert_eq!(o.anns.len(), 9);
+            let all = shown(&o, w);
+            save(&all, &format!("shown-{lang}.png"));
+            let out = o.output(w).unwrap();
+            save(&out, &format!("out-{lang}.png"));
+            let s = o.sel.unwrap();
+            let m = 12; // the frame and its handles
+            let mut different = 0;
+            for y in m..s.h - m {
+                for x in m..s.w - m {
+                    let (a, b) = ((((y + s.y) * all.w + x + s.x) * 4) as usize, ((y * out.w + x) * 4) as usize);
+                    different += usize::from(all.bgra[a..a + 3] != out.bgra[b..b + 3]);
+                }
+            }
+            assert_eq!(different, 0, "{lang}");
+        }
+    }
+
+    /// The real window, far outside the screen, has to show the picture the right way round.
+    fn not_mirrored() {
+        let (_, mut o) = overlay();
+        o.sel = Some(Rect::new(100, 100, 600, 400));
+        o.editing = true;
+        let (fw, fh) = (o.frozen.w, o.frozen.h);
+        let w = open(o, -9000, 0, false).unwrap();
+        let c = Canvas::new(fw, fh).unwrap();
+        // SAFETY: our own window drawn into our own canvas.
+        let ok = unsafe { windows::Win32::Storage::Xps::PrintWindow(w.hwnd, c.dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)) };
+        assert!(ok.as_bool());
+        let img = c.to_image();
+        save(&img, &format!("window-{}.png", lang()));
+        // The accent-coloured handle at the top left corner of the selection.
+        let at = |x: i32, y: i32| {
+            let i = ((y * fw + x) * 4) as usize;
+            [img.bgra[i], img.bgra[i + 1], img.bgra[i + 2]]
+        };
+        let accent = lbf_ui::theme::palette().accent.0;
+        assert_eq!(at(100, 100), [(accent >> 16) as u8, (accent >> 8) as u8, accent as u8]);
+        w.close();
+    }
+
+    fn typing() {
+        let (_, mut o) = overlay();
+        o.sel = Some(Rect::new(100, 100, 600, 400));
+        o.editing = true;
+        let (fw, fh) = (o.frozen.w, o.frozen.h);
+        let w = open(o, -9000, 0, false).unwrap();
+        let print = |name: &str| {
+            let c = Canvas::new(fw, fh).unwrap();
+            // SAFETY: our own window drawn into our own canvas.
+            let _ = unsafe { windows::Win32::Storage::Xps::PrintWindow(w.hwnd, c.dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)) };
+            let img = c.to_image();
+            save(&img, &format!("{name}-{}.png", lang()));
+            img
+        };
+        let send = |m: u32, wp: usize, lp: isize| {
+            // SAFETY: messages to our own window.
+            unsafe { SendMessageW(w.hwnd, m, Some(WPARAM(wp)), Some(LPARAM(lp))) };
+        };
+        let before = print("type0");
+        let at = (400 << 16) | 200;
+        send(WM_KEYDOWN, 0x58, 0);
+        send(WM_LBUTTONDOWN, 0, at);
+        send(WM_LBUTTONUP, 0, at);
+        // SAFETY: the text box of our own window.
+        let edit = unsafe { GetDlgItem(Some(w.hwnd), 500) }.unwrap();
+        let text = lbf_win::wide("سلام LBF Shot (1)!");
+        // SAFETY: NUL-terminated text.
+        unsafe { SetWindowTextW(edit, windows::core::PCWSTR(text.as_ptr())) }.unwrap();
+        print("type1");
+        send(WM_COMMAND, 1, 0);
+        assert!(print("type2").bgra != before.bgra);
+        // With something drawn, losing the focus does not close it; the second start does not open another one.
+        send(WM_ACTIVATE, 0, 0);
+        start(Mode::Region, w.handle());
+        assert_eq!(OPEN.get(), w.hwnd);
+        // SAFETY: plain query.
+        assert!(unsafe { IsWindow(Some(w.hwnd)) }.as_bool());
+        w.close();
+    }
+
+    #[test]
+    fn the_last_row_and_column_can_be_selected() {
+        let (w, mut o) = overlay();
+        let (fw, fh) = (o.frozen.w, o.frozen.h);
+        drag(&mut o, w, &[(fw - 200, fh - 100), (fw - 50, fh - 50), (fw - 1, fh - 1)]);
+        assert_eq!(o.sel, Some(Rect::new(fw - 200, fh - 100, 200, 100)));
+    }
+
+    #[test]
+    fn a_moved_selection_stays_on_the_screen() {
+        let (w, mut o) = overlay();
+        drag(&mut o, w, &[(100, 100), (200, 200), (300, 300)]);
+        drag(&mut o, w, &[(200, 200), (100, 100), (2, 2)]);
+        assert_eq!(o.sel, Some(Rect::new(0, 0, 200, 200)));
+        drag(&mut o, w, &[(200, 100), (100, 100), (0, 100)]);
+        assert!(o.sel.unwrap().w >= 2, "{:?}", o.sel);
+    }
+
+    #[test]
+    fn a_dot_with_the_pen() {
+        let (w, mut o) = overlay();
+        drag(&mut o, w, &[(100, 300), (200, 400), (300, 600)]);
+        let before = o.output(w).unwrap();
+        o.on_key(w, 0x50);
+        drag(&mut o, w, &[(200, 550)]);
+        assert!(o.output(w).unwrap().bgra != before.bgra);
+    }
+
+    #[test]
+    #[ignore]
+    fn paint_time() {
+        let (w, mut o) = overlay();
+        annotate(&mut o, w, "Hello");
+        o.mouse = (500, 600);
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            o.paint(w, o.back.as_ref().unwrap().dc);
+        }
+        println!("PAINT {}x{}: {:.1} ms", o.frozen.w, o.frozen.h, t.elapsed().as_secs_f64() * 20.0);
     }
 }

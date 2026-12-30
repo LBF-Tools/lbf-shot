@@ -7,7 +7,7 @@
 Press **Print Screen** (or `Ctrl+Print Screen` / `Win+Alt+S` if it is taken) and the screen freezes:
 
 - **Select** a region by dragging, or click to take the highlighted **window** (or the whole monitor). A magnifier shows exact pixels and the colour under the cursor.
-- **Annotate:** rectangle, ellipse, arrow, pen, highlighter, numbered steps, **text** (any language, IME-capable), pixelate (for hiding private details); pick a colour; undo. Shift keeps squares/circles. The selection can still be moved and resized.
+- **Annotate:** rectangle, ellipse, arrow, pen, highlighter, numbered steps, **text** (any language, IME-capable), pixelate (hides details; for passwords and the like, better leave them out of the picture); pick a colour; undo. Shift keeps squares/circles. The selection can still be moved and resized.
 - **Output:** Copy (`Enter` / `Ctrl+C`), Save as PNG/JPEG (`Ctrl+S`, dated file name — Solar Hijri in the Persian UI), **Pin to screen** (`F3`), or **Copy text** (`T`) using the OCR engine built into Windows.
 - **Pins** are always-on-top images: drag to move, wheel to zoom, Ctrl+wheel for transparency, double-click or Esc to close, right-click for more.
 - Tray menu: capture region, full screen, copy text from screen, start with Windows. Command line: `lbfshot --region | --screen | --ocr | --background`.
@@ -19,5 +19,11 @@ OCR languages are the ones installed in Windows (Settings → Time & language �
 - **Scrolling capture** (tray menu, or `lbfshot --scroll`): select the part of a window that scrolls; LBF Shot scrolls it
   for you (window messages — your mouse and keyboard stay free, and the window may even be covered) and stitches one
   long image, keeping sticky headers and footers once. Press Esc to stop early; it is copied and offered for saving.
+
+## Install
+
+Portable: download the zip from [Releases](https://github.com/LBF-Tools/lbf-shot/releases), extract it anywhere and run
+`lbfshot.exe`. The program is not signed yet, so Windows SmartScreen may warn on first start; `SHA256SUMS` on the release
+page lets you check the download.
 
 MIT License.

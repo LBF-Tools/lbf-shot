@@ -164,7 +164,8 @@ impl App {
         }
         items.push(None);
         items.push(Some((M_AUTOSTART, check(Self::autostart_enabled(), tr("menu-autostart")))));
-        if windows_owns_printscreen() {
+        // Newer versions of Windows take the key without the setting being there.
+        if windows_owns_printscreen() || (self.settings.hotkey == "PrintScreen" && self.hotkey.is_none_or(|h| h.vk != 0x2C || h.ctrl)) {
             items.push(Some((M_PRTSC, tr("menu-printscreen"))));
         }
         items.push(None);
@@ -252,13 +253,15 @@ impl Handler for App {
                 }
                 match res {
                     Ok(img) => {
-                        img.copy_to_clipboard(Some(w.hwnd));
+                        if !img.copy_to_clipboard(Some(w.hwnd)) {
+                            dialogs::message(None, &tr("copy-failed"), &tr("app-title"), Icon::Error);
+                        }
                         if let Some(t) = &self.tray {
                             t.notify(&tr("app-title"), &tr_args("scroll-done", &[("w", Arg::from(img.w as i64)), ("h", Arg::from(img.h as i64))]));
                         }
                         overlay::save_dialog(None, &img);
                     }
-                    Err(e) => dialogs::message(None, &format!("{}\n{e}", tr("scroll-failed")), &tr("app-title"), Icon::Error),
+                    Err(e) => dialogs::message(None, format!("{}\n{e}", tr("scroll-failed")).trim(), &tr("app-title"), Icon::Error),
                 }
             }
             m if m == self.taskbar_created => {
