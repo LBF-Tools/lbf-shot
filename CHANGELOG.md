@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2027-01-01
 
 - OCR moved into the SDK crate `lbf-ocr` (shared with LBF Clip); behaviour unchanged.
 - Dark-mode check boxes use the dark visual style with readable labels (`lbf-ui`).
