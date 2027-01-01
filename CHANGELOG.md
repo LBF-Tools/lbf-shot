@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — unreleased
+## 0.1.1 — 2027-01-01
 
 - **Less memory while you select:** the screen is held once instead of twice (one 1920×1200 screen: 19 → 11 MB; more with larger or
   several screens).
