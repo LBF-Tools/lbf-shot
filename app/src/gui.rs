@@ -20,6 +20,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 const MSG_TRAY: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_START: u32 = lbf_ui::WM_TOOL + 2;
 const HOTKEY_ID: i32 = 1;
+const TIMER_TRAY: usize = 1;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LBF Shot";
 const FALLBACK_HOTKEYS: [&str; 3] = ["PrintScreen", "Ctrl+PrintScreen", "Win+Alt+S"];
@@ -96,6 +97,12 @@ impl App {
                 break;
             }
         }
+    }
+
+    /// From now on reachable: the key and the icon next to the clock.
+    fn stay(&mut self, w: Win) {
+        self.register_hotkey(w);
+        self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &self.tip()));
     }
 
     fn tip(&self) -> String {
@@ -194,9 +201,14 @@ impl App {
 
 impl Handler for App {
     fn on_create(&mut self, w: Win) {
-        self.register_hotkey(w);
-        self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &self.tip()));
         w.handle().signal(MSG_START, 0);
+    }
+
+    fn on_timer(&mut self, w: Win, id: usize) {
+        w.kill_timer(id);
+        if id == TIMER_TRAY {
+            self.stay(w);
+        }
     }
 
     fn on_hotkey(&mut self, w: Win, _id: i32) {
@@ -212,6 +224,8 @@ impl Handler for App {
             MSG_START => {
                 let args = std::mem::take(&mut self.start_args);
                 self.handle_args(w, &args);
+                // The frozen screen first: a timer waits until it is drawn.
+                w.set_timer(TIMER_TRAY, 10);
             }
             MSG_TRAY => match (lparam.0 & 0xFFFF) as u32 {
                 0x0202 | 0x0400 => overlay::start(Mode::Region, w.handle()),

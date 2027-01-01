@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 — unreleased
+
+- **Less memory while you select:** the screen is held once instead of twice (one 1920×1200 screen: 19 → 11 MB; more with larger or
+  several screens).
+- Moving the mouse only redraws what has changed (one 1920×1200 screen: 7.5 → 0.6 ms).
+- When LBF Shot is started for a screenshot, the frozen screen appears before the tray icon and the key are set up.
+
 ## 0.1.0 — 2027-01-01
 
 - OCR moved into the SDK crate `lbf-ocr` (shared with LBF Clip); behaviour unchanged.

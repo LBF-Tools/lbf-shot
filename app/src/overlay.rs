@@ -112,9 +112,24 @@ enum Drag {
     Draw(i32, i32),
 }
 
+/// Height of the strips in which the window is drawn.
+const STRIP: i32 = 128;
+/// Side of the magnifier.
+const MAGNIFIER: i32 = 120;
+
+/// What looks different after a mouse move.
+#[derive(Debug, PartialEq)]
+enum Redraw {
+    Nothing,
+    Area(RECT),
+    All,
+}
+
 struct Overlay {
     frozen: Frozen,
-    back: Option<Canvas>,
+    /// Where a strip of the window is drawn before it is shown. (A buffer for all monitors would take as much memory as the
+    /// frozen screen itself.)
+    strip: Option<Canvas>,
     mode: Mode,
     /// Makes the pixelated blocks different in every picture.
     seed: u64,
@@ -181,7 +196,7 @@ pub fn start(mode: Mode, owner: UiHandle) {
     let (x, y) = (frozen.x, frozen.y);
     let ov = Overlay {
         frozen,
-        back: None,
+        strip: None,
         mode,
         seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1),
         windows,
@@ -496,6 +511,11 @@ impl Overlay {
                         let mut bx = r.x;
                         while bx < r.right() {
                             let (bw, bh) = (block.min(r.right() - bx), block.min(r.bottom() - by));
+                            let to = RECT { left: bx - ox, top: by - oy, right: bx - ox + bw, bottom: by - oy + bh };
+                            if !RectVisible(dc, &to).as_bool() {
+                                bx += block;
+                                continue;
+                            }
                             let (mut rs, mut gs, mut bs, mut n) = (0u32, 0u32, 0u32, 0u32);
                             for yy in (by..by + bh).step_by(2) {
                                 for xx in (bx..bx + bw).step_by(2) {
@@ -513,7 +533,7 @@ impl Overlay {
                                 h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                                 let off = |v: u32| (v as i32 + ((h >> 40) % 33) as i32 - 16).clamp(0, 255) as u32 & 0xF8;
                                 let br = CreateSolidBrush(COLORREF(off(ra) | (off(ga) << 8) | (off(ba) << 16)));
-                                FillRect(dc, &RECT { left: bx - ox, top: by - oy, right: bx - ox + bw, bottom: by - oy + bh }, br);
+                                FillRect(dc, &to, br);
                                 let _ = DeleteObject(HGDIOBJ(br.0));
                             }
                             bx += block;
@@ -528,10 +548,29 @@ impl Overlay {
         }
     }
 
+    /// Draws the area `r` of the window to `dc`, strip by strip.
+    fn show(&self, w: Win, dc: HDC, r: RECT) {
+        let Some(strip) = &self.strip else { return };
+        let mut y = r.top;
+        while y < r.bottom {
+            let h = strip.h.min(r.bottom - y);
+            // SAFETY: our own canvas; its coordinates are those of the window while this strip is drawn.
+            unsafe {
+                let _ = SetViewportOrgEx(strip.dc, 0, -y, None);
+                SelectClipRgn(strip.dc, None);
+                IntersectClipRect(strip.dc, r.left, y, r.right, y + h);
+                self.paint(w, strip.dc);
+                let _ = BitBlt(dc, r.left, y, r.right - r.left, h, Some(strip.dc), r.left, y, SRCCOPY);
+            }
+            y += h;
+        }
+    }
+
+    /// Draws everything. What lies outside of `dc` costs next to nothing.
     fn paint(&self, w: Win, dc: HDC) {
         let (fw, fh) = (self.frozen.w, self.frozen.h);
         let pal = lbf_ui::theme::palette();
-        // SAFETY: GDI drawing on the back buffer; created objects are deleted.
+        // SAFETY: GDI drawing in memory; created objects are deleted.
         unsafe {
             let _ = BitBlt(dc, 0, 0, fw, fh, Some(self.frozen.dc), 0, 0, SRCCOPY);
             // Dim everything outside the selection (or the hovered window).
@@ -618,21 +657,37 @@ impl Overlay {
         }
     }
 
-    fn magnifier(&self, w: Win, dc: HDC) {
-        let (mx, my) = self.mouse;
-        if mx < 0 {
-            return;
-        }
-        let src = 15;
-        let size = w.s(120);
-        let mut x = mx + w.s(20);
-        let mut y = my + w.s(20);
+    /// Where the magnifier is drawn for the current place of the mouse.
+    fn magnifier_at(&self, w: Win) -> (i32, i32) {
+        let ((mx, my), size) = (self.mouse, w.s(MAGNIFIER));
+        let (mut x, mut y) = (mx + w.s(20), my + w.s(20));
         if x + size > self.frozen.w {
             x = mx - w.s(20) - size;
         }
         if y + size + w.s(28) > self.frozen.h {
             y = my - w.s(20) - size - w.s(28);
         }
+        (x, y)
+    }
+
+    /// The magnifier with the label below it, which can be wider.
+    fn magnifier_area(&self, w: Win) -> RECT {
+        if self.mouse.0 < 0 {
+            return RECT { left: self.frozen.w, top: self.frozen.h, right: 0, bottom: 0 }; // not there yet
+        }
+        let (x, y) = self.magnifier_at(w);
+        let size = w.s(MAGNIFIER);
+        RECT { left: x, top: y, right: x + size * 2, bottom: y.max(0) + size + w.s(40) }
+    }
+
+    fn magnifier(&self, w: Win, dc: HDC) {
+        let (mx, my) = self.mouse;
+        if mx < 0 {
+            return;
+        }
+        let src = 15;
+        let size = w.s(MAGNIFIER);
+        let (x, y) = self.magnifier_at(w);
         // SAFETY: GDI drawing.
         unsafe {
             SetStretchBltMode(dc, COLORONCOLOR);
@@ -926,11 +981,20 @@ impl Overlay {
     }
 
     fn on_move(&mut self, w: Win, x: i32, y: i32) {
-        self.mouse = (x, y);
-        let hb = self.button_at(w, x, y);
-        if hb != self.hover_btn {
-            self.hover_btn = hb;
+        match self.moved_to(w, x, y) {
+            Redraw::Nothing => {}
+            // SAFETY: repaint request for a part of our own window.
+            Redraw::Area(r) => unsafe {
+                let _ = InvalidateRect(Some(w.hwnd), Some(&r), false);
+            },
+            Redraw::All => w.invalidate(),
         }
+    }
+
+    fn moved_to(&mut self, w: Win, x: i32, y: i32) -> Redraw {
+        let before = (self.magnifier_area(w), self.hover_btn, self.hover_window);
+        self.mouse = (x, y);
+        self.hover_btn = self.button_at(w, x, y);
         match self.drag {
             Drag::None => {
                 if !self.editing {
@@ -991,7 +1055,14 @@ impl Overlay {
                 }
             }
         }
-        w.invalidate();
+        if !matches!(self.drag, Drag::None) || (self.hover_btn, self.hover_window) != (before.1, before.2) {
+            return Redraw::All;
+        }
+        if self.editing {
+            return Redraw::Nothing; // there is no magnifier
+        }
+        let (a, b) = (before.0, self.magnifier_area(w));
+        Redraw::Area(RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
     }
 
     fn on_up(&mut self, w: Win, x: i32, y: i32) {
@@ -1066,7 +1137,7 @@ impl Overlay {
 
 impl Handler for Overlay {
     fn on_create(&mut self, w: Win) {
-        self.back = Canvas::new(self.frozen.w, self.frozen.h);
+        self.strip = Canvas::new(self.frozen.w, STRIP.min(self.frozen.h));
         if self.mode == Mode::Screen {
             let (cx, cy) = window::cursor_pos();
             let m = window::monitor_rect_at(cx, cy);
@@ -1103,13 +1174,10 @@ impl Handler for Overlay {
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                // SAFETY: paint into the back buffer, then blit to the window.
+                // SAFETY: standard paint cycle.
                 unsafe {
                     let dc = BeginPaint(w.hwnd, &mut ps);
-                    if let Some(back) = &self.back {
-                        self.paint(w, back.dc);
-                        let _ = BitBlt(dc, 0, 0, back.w, back.h, Some(back.dc), 0, 0, SRCCOPY);
-                    }
+                    self.show(w, dc, ps.rcPaint);
                     let _ = EndPaint(w.hwnd, &ps);
                 }
                 Some(LRESULT(0))
@@ -1195,7 +1263,7 @@ impl Handler for Overlay {
         if OPEN.get() == w.hwnd {
             OPEN.set(HWND::default());
         }
-        self.back = None;
+        self.strip = None;
     }
 }
 
@@ -1283,7 +1351,7 @@ mod tests {
         }
         let o = Overlay {
             frozen: Frozen::from_canvas(c, m.x, m.y),
-            back: Canvas::new(m.w, m.h),
+            strip: Canvas::new(m.w, STRIP),
             mode: Mode::Region,
             seed: 1,
             windows: vec![],
@@ -1315,8 +1383,8 @@ mod tests {
     }
 
     fn shown(o: &Overlay, w: Win) -> Image {
-        let b = o.back.as_ref().unwrap();
-        o.paint(w, b.dc);
+        let b = Canvas::new(o.frozen.w, o.frozen.h).unwrap();
+        o.show(w, b.dc, RECT { left: 0, top: 0, right: b.w, bottom: b.h });
         b.to_image()
     }
 
@@ -1373,6 +1441,25 @@ mod tests {
         }
     }
 
+    /// The real window as Windows shows it, which takes a moment after it was drawn.
+    fn photograph(w: Win, c: &Canvas) {
+        // SAFETY: our own window drawn into our own canvas.
+        unsafe {
+            let _ = UpdateWindow(w.hwnd);
+            for _ in 0..50 {
+                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                assert!(windows::Win32::Storage::Xps::PrintWindow(w.hwnd, c.dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool());
+                let _ = GdiFlush();
+                // Apart from a few letters, the sample picture is light everywhere, also where it is dimmed.
+                let some = || c.pixels().as_chunks::<4>().0.iter().step_by(997);
+                if some().filter(|p| p[..3] == [0, 0, 0]).count() * 10 < some().count() {
+                    return;
+                }
+            }
+        }
+        panic!("the window stays black");
+    }
+
     /// The real window, far outside the screen, has to show the picture the right way round.
     fn not_mirrored() {
         let (_, mut o) = overlay();
@@ -1381,9 +1468,7 @@ mod tests {
         let (fw, fh) = (o.frozen.w, o.frozen.h);
         let w = open(o, -9000, 0, false).unwrap();
         let c = Canvas::new(fw, fh).unwrap();
-        // SAFETY: our own window drawn into our own canvas.
-        let ok = unsafe { windows::Win32::Storage::Xps::PrintWindow(w.hwnd, c.dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)) };
-        assert!(ok.as_bool());
+        photograph(w, &c);
         let img = c.to_image();
         save(&img, &format!("window-{}.png", lang()));
         // The accent-coloured handle at the top left corner of the selection.
@@ -1404,8 +1489,7 @@ mod tests {
         let w = open(o, -9000, 0, false).unwrap();
         let print = |name: &str| {
             let c = Canvas::new(fw, fh).unwrap();
-            // SAFETY: our own window drawn into our own canvas.
-            let _ = unsafe { windows::Win32::Storage::Xps::PrintWindow(w.hwnd, c.dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)) };
+            photograph(w, &c);
             let img = c.to_image();
             save(&img, &format!("{name}-{}.png", lang()));
             img
@@ -1434,6 +1518,62 @@ mod tests {
         // SAFETY: plain query.
         assert!(unsafe { IsWindow(Some(w.hwnd)) }.as_bool());
         w.close();
+    }
+
+    /// Strips are only a way of saving memory: nothing may be cut off or shifted where they meet.
+    #[test]
+    fn strips_show_the_same_as_one_picture() {
+        let (w, mut o) = overlay();
+        annotate(&mut o, w, "Hello, a line (1)");
+        for (editing, mouse) in [(true, (500, 600)), (false, (STRIP * 2 - 60, STRIP * 3 - 40))] {
+            (o.editing, o.mouse) = (editing, mouse);
+            let whole = Canvas::new(o.frozen.w, o.frozen.h).unwrap();
+            o.paint(w, whole.dc);
+            assert!(whole.to_image().bgra == shown(&o, w).bgra, "editing {editing}");
+        }
+        // Only a part of the window.
+        let part = Canvas::new(o.frozen.w, o.frozen.h).unwrap();
+        o.show(w, part.dc, RECT { left: 50, top: 70, right: 300, bottom: 70 + STRIP + 9 });
+        let (part, whole) = (part.to_image(), shown(&o, w));
+        for (x, y, inside) in [(50, 70, true), (299, 78 + STRIP, true), (49, 100, false), (300, 100, false), (100, 69, false), (100, 79 + STRIP, false)] {
+            let i = ((y * part.w + x) * 4) as usize;
+            assert_eq!(part.bgra[i..i + 3] == whole.bgra[i..i + 3], inside, "{x},{y}");
+        }
+    }
+
+    /// After every mouse move only what has changed is drawn. It has to look as if everything was.
+    #[test]
+    fn partly_drawn_looks_the_same() {
+        let (w, mut o) = overlay();
+        let (fw, fh) = (o.frozen.w, o.frozen.h);
+        o.windows = vec![Rect::new(300, 200, 400, 300), Rect::new(0, 0, fw, fh)];
+        let screen = Canvas::new(fw, fh).unwrap();
+        o.show(w, screen.dc, RECT { left: 0, top: 0, right: fw, bottom: fh });
+        let mut parts = 0;
+        let mut go = |o: &mut Overlay, x: i32, y: i32| {
+            match o.moved_to(w, x, y) {
+                Redraw::Nothing => {}
+                Redraw::Area(r) => {
+                    parts += 1;
+                    o.show(w, screen.dc, r);
+                }
+                Redraw::All => o.show(w, screen.dc, RECT { left: 0, top: 0, right: fw, bottom: fh }),
+            }
+            assert!(screen.to_image().bgra == shown(o, w).bgra, "{x},{y}");
+        };
+        for (x, y) in [(50, 60), (52, 61), (90, 130), (290, 190), (310, 210), (330, 260), (720, 260)] {
+            go(&mut o, x, y);
+        }
+        for (x, y) in [(fw - 1, fh - 1), (fw - 3, fh - 5), (fw - 150, 2), (fw - 148, 0), (0, fh - 1), (4, fh - 90), (0, 0)] {
+            go(&mut o, x, y);
+        }
+        assert!(parts >= 8, "{parts}");
+        // While drawing there is no magnifier; only the buttons react.
+        (o.sel, o.editing) = (Some(Rect::new(100, 100, 600, 400)), true);
+        o.moved_to(w, 200, 200);
+        assert_eq!(o.moved_to(w, 210, 220), Redraw::Nothing);
+        let t = o.toolbar_rect(w).unwrap();
+        assert_eq!((o.moved_to(w, t.x + 20, t.y + 20), o.moved_to(w, t.x + 21, t.y + 20)), (Redraw::All, Redraw::Nothing));
     }
 
     #[test]
@@ -1470,10 +1610,19 @@ mod tests {
         let (w, mut o) = overlay();
         annotate(&mut o, w, "Hello");
         o.mouse = (500, 600);
+        let c = Canvas::new(o.frozen.w, o.frozen.h).unwrap();
         let t = std::time::Instant::now();
         for _ in 0..50 {
-            o.paint(w, o.back.as_ref().unwrap().dc);
+            o.show(w, c.dc, RECT { left: 0, top: 0, right: c.w, bottom: c.h });
         }
         println!("PAINT {}x{}: {:.1} ms", o.frozen.w, o.frozen.h, t.elapsed().as_secs_f64() * 20.0);
+        (o.editing, o.sel) = (false, None);
+        let t = std::time::Instant::now();
+        for i in 0..50 {
+            if let Redraw::Area(r) = o.moved_to(w, 500 + i, 600) {
+                o.show(w, c.dc, r);
+            }
+        }
+        println!("PAINT mouse move: {:.1} ms", t.elapsed().as_secs_f64() * 20.0);
     }
 }
